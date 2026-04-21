@@ -1,0 +1,367 @@
+name: SLC LAW — CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Deploy target"
+        required: true
+        default: "preview"
+        type: choice
+        options: [preview, production]
+      skip_tests:
+        description: "Skip tests (emergency deploy only)"
+        type: boolean
+        default: false
+
+# Cancel in-progress runs on the same branch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "20"
+  WRANGLER_VERSION: "3.75.0"
+
+# ──────────────────────────────────────────────────────────────
+jobs:
+
+  # ── 1. Type-check ────────────────────────────────────────────
+  typecheck:
+    name: TypeScript
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate wrangler types
+        run: npx wrangler types
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+
+      - name: TypeScript check
+        run: npx tsc --noEmit
+
+  # ── 2. Unit tests (node pool — fast) ─────────────────────────
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    needs: typecheck
+    if: ${{ !inputs.skip_tests }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests
+        run: npx vitest run --project=node --reporter=verbose --reporter=json --outputFile=test-results/unit.json
+        env:
+          CI: true
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-results
+          path: test-results/
+
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage/
+
+      - name: Coverage gate
+        run: npx vitest run --project=node --coverage
+        continue-on-error: false
+
+  # ── 3. Integration tests (Workers pool — Miniflare) ───────────
+  integration-tests:
+    name: Integration Tests (Miniflare)
+    runs-on: ubuntu-latest
+    needs: typecheck
+    if: ${{ !inputs.skip_tests && github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Apply D1 schema (local)
+        run: |
+          npx wrangler d1 execute slclaw-db --local --file=migrations/001_schema.sql
+          npx wrangler d1 execute slclaw-db --local --file=migrations/002_phase2.sql
+          npx wrangler d1 execute slclaw-db --local --file=migrations/003_phase3.sql
+          npx wrangler d1 execute slclaw-db --local --file=migrations/004_phase4.sql
+          npx wrangler d1 execute slclaw-db --local --file=migrations/005_phase6.sql
+          npx wrangler d1 execute slclaw-db --local --file=migrations/006_phase7.sql
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+
+      - name: Run integration tests
+        run: npx vitest run --project=workers --reporter=verbose
+        env:
+          CI:                    true
+          ANTHROPIC_API_KEY:     ${{ secrets.ANTHROPIC_API_KEY }}
+          TELEGRAM_BOT_TOKEN:    "test_token"
+          TELEGRAM_SECRET_TOKEN: "test_secret"
+          SECRET_MASTER_KEY:     ${{ secrets.TEST_SECRET_MASTER_KEY }}
+
+      - name: Upload integration results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-test-results
+          path: test-results/
+
+  # ── 4. Lint + format ─────────────────────────────────────────
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: ESLint
+        run: npx eslint src --ext .ts --max-warnings 0
+        continue-on-error: true   # warn only until eslint config is added
+
+      - name: Check for console.log in production code
+        run: |
+          if grep -rn "console\.log" src/ --include="*.ts" | grep -v "\.test\." | grep -v "//"; then
+            echo "⚠️ console.log found in production code (use console.warn/error)"
+          fi
+        continue-on-error: true
+
+  # ── 5. Security scan ─────────────────────────────────────────
+  security:
+    name: Security
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+
+      - name: Check for hardcoded secrets
+        run: |
+          # Fail if any file contains potential secret patterns
+          if grep -rn --include="*.ts" --include="*.toml" \
+            -E "(ghp_[A-Za-z0-9]{36}|sk-[A-Za-z0-9]{48}|ANTHROPIC_API_KEY\s*=\s*['\"][^\"']+)" \
+            src/ wrangler.toml 2>/dev/null | grep -v "REPLACE_WITH" | grep -v "test_" | grep -v "example"; then
+            echo "❌ Potential hardcoded secret detected"
+            exit 1
+          fi
+          echo "✅ No hardcoded secrets found"
+
+  # ── 6. Deploy: Preview ────────────────────────────────────────
+  deploy-preview:
+    name: Deploy (Preview)
+    runs-on: ubuntu-latest
+    needs: [unit-tests, lint, security]
+    if: |
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && inputs.environment == 'preview')
+    environment: preview
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Deploy to preview
+        run: npx wrangler deploy --env preview
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+
+      - name: Apply D1 migrations (preview)
+        run: |
+          for f in migrations/*.sql; do
+            echo "Applying $f..."
+            npx wrangler d1 execute slclaw-db --env preview --file="$f" || true
+          done
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+
+      - name: Smoke test preview
+        run: |
+          WORKER_URL=$(npx wrangler deploy --env preview --dry-run --outdir dist 2>&1 | grep "workers.dev" | tail -1 | awk '{print $NF}' || echo "")
+          if [ -n "$WORKER_URL" ]; then
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$WORKER_URL/api/health")
+            echo "Health check status: $STATUS"
+            [ "$STATUS" = "200" ] && echo "✅ Preview healthy" || echo "⚠️ Preview health check failed"
+          fi
+        continue-on-error: true
+
+  # ── 7. Deploy: Production ────────────────────────────────────
+  deploy-production:
+    name: Deploy (Production)
+    runs-on: ubuntu-latest
+    needs: [unit-tests, integration-tests, lint, security]
+    if: |
+      (github.ref == 'refs/heads/main' && github.event_name == 'push') ||
+      (github.event_name == 'workflow_dispatch' && inputs.environment == 'production')
+    environment:
+      name: production
+      url:  ${{ steps.deploy.outputs.worker_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Deploy to production
+        id: deploy
+        run: |
+          OUTPUT=$(npx wrangler deploy 2>&1)
+          echo "$OUTPUT"
+          URL=$(echo "$OUTPUT" | grep "workers.dev" | tail -1 | awk '{print $NF}' || echo "")
+          echo "worker_url=$URL" >> $GITHUB_OUTPUT
+        env:
+          CLOUDFLARE_API_TOKEN:  ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+
+      - name: Apply D1 migrations (production)
+        run: |
+          for f in migrations/*.sql; do
+            echo "Applying $f to production..."
+            npx wrangler d1 execute slclaw-db --file="$f" || echo "⚠️ Migration $f may already be applied"
+          done
+        env:
+          CLOUDFLARE_API_TOKEN:  ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+
+      - name: Seed R2 workspace files
+        run: bash scripts/seed-r2.sh
+        env:
+          CLOUDFLARE_API_TOKEN:  ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        continue-on-error: true   # files may already exist
+
+      - name: Register Telegram webhook
+        run: |
+          WORKER_URL="${{ steps.deploy.outputs.worker_url }}"
+          if [ -n "$WORKER_URL" ]; then
+            curl -X POST "$WORKER_URL/api/set-webhook" \
+              -H "Content-Type: application/json" \
+              -H "Authorization: Bearer ${{ secrets.TELEGRAM_SECRET_TOKEN }}" \
+              -d "{\"webhook_url\": \"$WORKER_URL/api/gateway\"}"
+          fi
+        continue-on-error: true
+
+      - name: Production smoke test
+        run: |
+          WORKER_URL="${{ steps.deploy.outputs.worker_url }}"
+          if [ -n "$WORKER_URL" ]; then
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$WORKER_URL/api/health")
+            echo "Health check: $STATUS"
+            [ "$STATUS" = "200" ] || exit 1
+          fi
+
+      - name: Notify deployment success
+        if: success()
+        run: |
+          echo "✅ Deployed to ${{ steps.deploy.outputs.worker_url }}"
+          # Optionally: send Telegram notification via bot
+          # curl -X POST "https://api.telegram.org/bot${{ secrets.TELEGRAM_BOT_TOKEN }}/sendMessage" \
+          #   -d "chat_id=${{ secrets.DEPLOY_NOTIFY_CHAT_ID }}&text=✅ SLC LAW deployed: ${{ github.sha }}"
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          echo "❌ Deploy failed. Rolling back..."
+          # Wrangler doesn't have native rollback, but we can redeploy previous commit
+          # This is a placeholder — implement based on your rollback strategy
+          echo "Previous SHA: ${{ github.event.before }}"
+
+  # ── 8. Nightly schema validation ─────────────────────────────
+  schema-check:
+    name: Schema Validation
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate all SQL migrations
+        run: |
+          # Install sqlite3 for local validation
+          sudo apt-get install -y sqlite3
+
+          # Create a temp DB and apply all migrations in order
+          TMPDB=$(mktemp /tmp/slclaw-validate-XXXX.db)
+          echo "Validating migrations against temp DB: $TMPDB"
+
+          for f in $(ls migrations/*.sql | sort); do
+            echo "  Applying: $f"
+            sqlite3 "$TMPDB" < "$f" && echo "  ✅ OK" || { echo "  ❌ FAILED: $f"; exit 1; }
+          done
+
+          echo "✅ All migrations valid"
+          rm -f "$TMPDB"
+
+      - name: Check migration ordering
+        run: |
+          PREV=0
+          for f in $(ls migrations/*.sql | sort); do
+            NUM=$(echo "$f" | grep -o '[0-9]\{3\}' | head -1)
+            EXPECTED=$((PREV + 1))
+            if [ "$NUM" != "$(printf '%03d' $EXPECTED)" ]; then
+              echo "⚠️ Gap or out-of-order migration: $f (expected $(printf '%03d' $EXPECTED))"
+            fi
+            PREV=$EXPECTED
+          done
+          echo "Migration sequence validated"

@@ -1,0 +1,29 @@
+{
+  "name": "slclaw",
+  "version": "2.0.0",
+  "description": "SLC LAW — Serverless OpenClaw clone on Cloudflare Workers",
+  "private": true,
+  "scripts": {
+    "dev":              "wrangler dev",
+    "deploy":           "wrangler deploy",
+    "preview":          "wrangler deploy --preview",
+    "db:init":          "wrangler d1 execute slclaw-db --file=schema.sql",
+    "db:local":         "wrangler d1 execute slclaw-db --local --file=schema.sql",
+    "db:migrate":       "wrangler d1 execute slclaw-db --file=migrations/002_phase2.sql",
+    "db:migrate:local": "wrangler d1 execute slclaw-db --local --file=migrations/002_phase2.sql",
+    "seed:r2":          "bash scripts/seed-r2.sh",
+    "seed:r2:local":    "bash scripts/seed-r2.sh --local",
+    "test":             "vitest run",
+    "test:watch":       "vitest",
+    "test:phase2":      "vitest run tests/phase2.test.ts",
+    "types":            "wrangler types"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.5.0",
+    "@cloudflare/workers-types":       "^4.20240909.0",
+    "typescript":                      "^5.5.4",
+    "vitest":                          "^2.0.0",
+    "wrangler":                        "^3.75.0"
+  },
+  "dependencies": {}
+}

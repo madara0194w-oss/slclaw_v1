@@ -1,0 +1,95 @@
+# ============================================================
+# SLC LAW — Serverless OpenClaw (Clawdbot/Molt Bot) Clone
+# Phase 1: wrangler.toml
+# Stack: Workers + Durable Objects + D1 + R2 + Cron
+# ============================================================
+
+name = "slclaw"
+main = "src/index.ts"
+compatibility_date = "2024-09-23"
+compatibility_flags = ["nodejs_compat"]
+
+# ── Workers config ──────────────────────────────────────────
+[build]
+command = "npm run build"
+
+[vars]
+# Non-secret runtime vars (secrets go in `wrangler secret put`)
+ENVIRONMENT        = "production"
+LOG_LEVEL          = "info"
+TELEGRAM_API_URL   = "https://api.telegram.org"
+ANTHROPIC_MODEL    = "claude-sonnet-4-20250514"
+MAX_TOKENS         = "4096"
+AGENT_DEFAULT      = "CodeClaw"
+WORKSPACE_PREFIX   = "workspaces/"   # R2 key prefix for agent workspaces
+MEMORY_CHUNK_LIMIT = "20"            # max memory chunks returned in context
+
+# ── Durable Objects ─────────────────────────────────────────
+[[durable_objects.bindings]]
+name        = "SESSION_DO"          # env.SESSION_DO in Worker
+class_name  = "SessionDurableObject"
+
+[[durable_objects.bindings]]
+name        = "AGENT_DO"
+class_name  = "AgentDurableObject"
+
+# DO migrations — bump tag on schema changes
+[[migrations]]
+tag  = "v1"
+new_classes = ["SessionDurableObject", "AgentDurableObject"]
+
+# ── D1 Databases ─────────────────────────────────────────────
+[[d1_databases]]
+binding      = "DB"                  # env.DB
+database_name = "slclaw-db"
+database_id  = "REPLACE_WITH_YOUR_D1_ID"   # `wrangler d1 create slclaw-db`
+
+# ── R2 Buckets ───────────────────────────────────────────────
+[[r2_buckets]]
+binding     = "R2"                   # env.R2
+bucket_name = "slclaw-workspace"     # `wrangler r2 bucket create slclaw-workspace`
+
+[[r2_buckets]]
+binding     = "MEDIA"
+bucket_name = "slclaw-media"         # for Telegram file uploads
+
+# ── Cron Triggers ────────────────────────────────────────────
+# ── KV Namespaces (Phase 7) ───────────────────────────────────
+# wrangler kv namespace create VAULT_KV  → paste id below
+# wrangler kv namespace create RATE_KV   → paste id below
+# wrangler kv namespace create CACHE_KV  → paste id below
+
+[[kv_namespaces]]
+binding = "VAULT_KV"
+id      = "REPLACE_WITH_VAULT_KV_ID"
+
+[[kv_namespaces]]
+binding = "RATE_KV"
+id      = "REPLACE_WITH_RATE_KV_ID"
+
+[[kv_namespaces]]
+binding = "CACHE_KV"
+id      = "REPLACE_WITH_CACHE_KV_ID"
+
+[triggers]
+crons = [
+  "*/15 * * * *",   # memory compaction + rate limit window cleanup
+  "0 * * * *",      # hourly: GC + secret expiry sweep + cache warm
+  "0 0 * * *",      # daily: secret rotation reminders
+]
+
+# ── Routes (optional: custom domain) ────────────────────────
+# [[routes]]
+# pattern = "slclaw.yourdomain.com/*"
+# zone_name = "yourdomain.com"
+
+# ── Dev overrides ────────────────────────────────────────────
+[dev]
+port = 8787
+local_protocol = "http"
+
+# ── Secrets (set via CLI, never committed) ───────────────────
+# wrangler secret put TELEGRAM_BOT_TOKEN
+# wrangler secret put TELEGRAM_SECRET_TOKEN   (webhook verify)
+# wrangler secret put ANTHROPIC_API_KEY
+# wrangler secret put SECRET_MASTER_KEY       (Phase 7 — generate: openssl rand -hex 32)
